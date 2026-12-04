@@ -115,7 +115,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "v4.0.4.20261204"
+VERSION = "v4.0.5.20261204"
 
 ZSTD_MAGIC = 0xFD2FB528
 
@@ -1496,26 +1496,35 @@ def probe(path: str, zstd_exe: str, timeout: int = 900, workdir: str | None = No
     return {"path": path, "probe": True, "size": size, "frames": len(frames)}
 
 
+def _H(text: str) -> str:
+    """argparse 会对 help 文本再做一次 %-格式化（Python 3.14 起在 add_argument 当场校验），
+    所以 help 里想显示字面百分号必须写成 %%。统一由本函数转义，写帮助文本时照常写 %TEMP%。
+    只有 help= 会被 %-格式化，description / version 不走这条路径。"""
+    return text.replace("%", "%%")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="DSH 会话修复器（V4 原生版 %s）" % VERSION)
-    ap.add_argument("--root", required=True, help="会话文件或会话目录")
-    ap.add_argument("--out", default=None, help="输出目录（默认 <root>_修复输出）")
-    ap.add_argument("--apply", action="store_true", help="官方校验通过后覆盖原文件")
-    ap.add_argument("--dry-run", action="store_true", help="只诊断，不写任何文件")
-    ap.add_argument("--probe", action="store_true", help="只探测容器层（看大小/帧/解压耗时）")
-    ap.add_argument("--zstd-exe", default=None, help="zstd 可执行文件路径")
+    ap.add_argument("--root", required=True, help=_H("会话文件或会话目录"))
+    ap.add_argument("--out", default=None, help=_H("输出目录（默认 <root>_修复输出）"))
+    ap.add_argument("--apply", action="store_true", help=_H("官方校验通过后覆盖原文件"))
+    ap.add_argument("--dry-run", action="store_true", help=_H("只诊断，不写任何文件"))
+    ap.add_argument("--probe", action="store_true", help=_H("只探测容器层（看大小/帧/解压耗时）"))
+    ap.add_argument("--zstd-exe", default=None, help=_H("zstd 可执行文件路径"))
     ap.add_argument("--no-salvage", dest="salvage", action="store_false", default=True,
-                    help="尾帧被写中断时不尝试抢救，直接按官方读法丢弃该帧")
+                    help=_H("尾帧被写中断时不尝试抢救，直接按官方读法丢弃该帧"))
     ap.add_argument("--zstd-timeout", type=int, default=120,
-                    help="单次 zstd 调用的超时秒数，默认 120；超时就强杀子进程并报错，"
-                         "不会一直挂着（正常解压这份 29 MB 会话只需 0.3 秒）")
+                    help=_H("单次 zstd 调用的超时秒数，默认 120；超时就强杀子进程并报错，"
+                            "不会一直挂着（正常解压这份 29 MB 会话只需 0.3 秒）"))
     ap.add_argument("--work-dir", default=None,
-                    help="中间文件放哪个目录；默认为数据盘上 <输出目录> 旁的临时目录，"
-                         "不用系统 %TEMP%")
+                    help=_H("中间文件放哪个目录；默认为数据盘上 <输出目录> 旁的临时目录，"
+                            "不用系统 %TEMP%"))
     ap.add_argument("--version", action="version", version="DSH 会话修复器 %s" % VERSION)
-    ap.add_argument("--no-tail-close", action="store_true", help="跳过尾部闭合（只做空 callId 回填）")
-    ap.add_argument("--no-official-check", action="store_true", help="跳过官方校验")
-    ap.add_argument("--checker", default=None, help="官方校验器路径（默认同目录 官方校验器/官方校验.mjs）")
+    ap.add_argument("--no-tail-close", action="store_true",
+                    help=_H("跳过尾部闭合（只做空 callId 回填）"))
+    ap.add_argument("--no-official-check", action="store_true", help=_H("跳过官方校验"))
+    ap.add_argument("--checker", default=None,
+                    help=_H("官方校验器路径（默认同目录 官方校验器/官方校验.mjs）"))
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
