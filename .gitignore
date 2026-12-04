@@ -13,8 +13,8 @@
 /__pycache__
 /好文件
 /坏文件
-/校验器/session-format
-/校验器/session-format-v3-to-v4
-/校验器/stub-util
-/校验器/stub-v2to3
-/校验器/校验.mjs
+/官方校验器/package-lock.json
+/官方校验器/node_modules
+/校验器
+/最新版校验器
+/zstd-v1.5.7-win64
