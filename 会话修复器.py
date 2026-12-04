@@ -44,10 +44,27 @@ DSH 会话修复器（V4 原生版）
 用法
 ----
   python 会话修复器.py --root <会话文件或会话目录> [--out <输出目录>] [-v]
-                        [--apply] [--dry-run]
-                        [--zstd-exe <zstd 可执行文件>]
+                        [--apply] [--dry-run] [--probe]
+                        [--zstd-exe <zstd 可执行文件>] [--zstd-timeout 秒]
                         [--no-tail-close] [--no-official-check]
                         [--checker 官方校验器/官方校验.mjs]
+
+  路径（--root/--out/--zstd-exe/--checker）相对、绝对都行；
+  相对路径以「执行命令时所在目录」为准。
+
+  --probe    : 只探容器层：文件多大、几个帧、每帧解压多久、header 是什么。
+               进度看起来停住时先跑这个，一屏就能看出卡在哪。
+
+版本变更（v4.0.2）
+------------------
+  1. 容器层重写，修掉「进度停在某一帧、程序像卡死」的问题：
+     不再把 zstd 子进程的 stdout 直接重定向到磁盘文件句柄；stdin 明确断开，
+     子进程无法因为等输入而永久阻塞；stderr 走临时文件，杜绝管道写满卡死；
+     每个 zstd 调用都带超时（--zstd-timeout，默认 900 秒），超时就终止并报错。
+  2. 扫帧改用 mmap，不再把整个会话文件读进内存；进度全程实时输出（带 flush，
+     重定向到文件或管道时同样实时可见）。
+  3. 没改动过的行原样透传（不再逐行重新序列化）：更快，且对原文件改动更小。
+  4. 系统 zstd 不可用时，自动退回 python 的 zstandard 模块解压（装了就用）。
 
 输出
 ----
@@ -60,14 +77,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
-VERSION = "v4.0.20261204"
+VERSION = "v4.0.2.20261204"
 
 ZSTD_MAGIC = 0xFD2FB528
 
@@ -105,10 +124,26 @@ def find_zstd(explicit: str | None) -> str:
     cands.append(shutil.which("zstd") or "")
     for c in cands:
         if c and os.path.exists(c):
-            return c
+            return os.path.abspath(c)
     raise FileNotFoundError(
         "未找到 zstd 可执行文件。请用 --zstd-exe 指定，或把 zstd 放到本脚本同级目录。"
     )
+
+
+def log(msg: str = "") -> None:
+    """进度输出一律 flush：输出被重定向到文件或管道时也能实时看到，不会像卡住。"""
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+
+
+def fmt_size(n: float) -> str:
+    if n < 1024:
+        return "%d B" % n
+    for unit in ("KB", "MB", "GB"):
+        n /= 1024.0
+        if n < 1024 or unit == "GB":
+            return "%.1f %s" % (n, unit)
+    return "%.1f GB" % n
 
 
 def scan_zstd_frames(buf: bytes):
@@ -163,34 +198,222 @@ def scan_zstd_frames(buf: bytes):
     return frames, None
 
 
-def zstd_decompress_to(blob_path: str, start: int, end: int, out_path: str, zstd_exe: str) -> None:
-    """把 [start,end) 这段单帧解压到 out_path，全程走磁盘，不占内存。"""
-    with open(blob_path, "rb") as f:
-        f.seek(start)
-        chunk = f.read(end - start)
+class ZstdError(RuntimeError):
+    pass
+
+
+def scan_frames_of_file(path: str):
+    """扫 zstd 帧边界。
+
+    与 scan_zstd_frames 同构，但走 mmap 而不是把整个文件读进内存：
+    大文件不会再把常驻内存吃满（这是「看起来卡死」的另一条常见路径）。
+    """
+    if os.path.getsize(path) == 0:
+        return [], None
+    with open(path, "rb") as f:
+        try:
+            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        except (ValueError, OSError):
+            return scan_zstd_frames(f.read())
+        try:
+            return scan_zstd_frames(mm)
+        finally:
+            mm.close()
+
+
+def _decompress_with_module(blob_path: str, start: int, end: int, out_path: str,
+                            tolerant: bool = False) -> bool:
+    """保底方案：系统 zstd 跑不动时，用 python 的 zstandard 模块解压。
+
+    tolerant=True 时，允许输入在帧中间被截断：只输出能解出来的部分。
+    """
+    try:
+        import zstandard  # type: ignore
+    except Exception:  # noqa: BLE001
+        return False
+    with open(blob_path, "rb") as src, open(out_path, "wb") as out:
+        src.seek(start)
+        left = end - start
+        dobj = zstandard.ZstdDecompressor().decompressobj()
+        while left > 0:
+            chunk = src.read(min(1 << 20, left))
+            if not chunk:
+                break
+            left -= len(chunk)
+            try:
+                out.write(dobj.decompress(chunk))
+            except Exception:  # noqa: BLE001
+                if not tolerant:
+                    raise
+                break
+        try:
+            out.write(dobj.flush())
+        except Exception:  # noqa: BLE001
+            if not tolerant:
+                raise
+    return True
+
+
+def zstd_decompress_to(blob_path: str, start: int, end: int, out_path: str,
+                       zstd_exe: str, timeout: int = 900, tolerant: bool = False) -> None:
+    """把 [start,end) 这段单帧流式解压到 out_path。
+
+    tolerant=True 用于抢救「被写中断的尾帧」：输入在帧中间截断时 zstd 会报错，
+    但报错前已经写出的部分是可用的，此时按抢救模式接受它。
+
+    与 v4.0.1 的差别，全是为了不在 Windows 上卡住：
+      * 不再把子进程的 stdout 直接重定向到磁盘文件句柄，改为读管道、由本进程落盘；
+      * 子进程 stdin 明确断开（DEVNULL），它不可能因为等输入而永久阻塞；
+      * 子进程 stderr 写临时文件，杜绝「没人读管道 → 子进程写满管道卡死」；
+      * 用独立的看门狗线程计时，到点直接杀子进程：即使子进程一个字节都不输出、
+        让读管道永远等下去，超时也一定会生效（只靠读循环里判时间会失效）；
+      * 系统 zstd 不可用时自动退回 python 的 zstandard 模块。
+    """
     fd, zf = tempfile.mkstemp(suffix=".zst")
     os.close(fd)
+    err_path = zf + ".err"
     try:
-        with open(zf, "wb") as f:
-            f.write(chunk)
-        with open(out_path, "wb") as out:
-            r = subprocess.run([zstd_exe, "-d", "-f", "-c", zf], stdout=out, stderr=subprocess.PIPE)
-        if r.returncode != 0:
-            raise RuntimeError("zstd 解压失败: %s" % r.stderr.decode("utf-8", "replace")[:300])
+        with open(blob_path, "rb") as src, open(zf, "wb") as dst:
+            src.seek(start)
+            left = end - start
+            while left > 0:
+                chunk = src.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                left -= len(chunk)
+                dst.write(chunk)
+        if os.path.getsize(zf) == 0:
+            raise ZstdError("帧区间为空：[%d,%d)" % (start, end))
+        killed = {"by_watchdog": False}
+        with open(err_path, "wb") as errf:
+            proc = subprocess.Popen([zstd_exe, "-d", "-f", "-q", "-c", zf],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=errf, bufsize=0)
+
+            def _watchdog():
+                killed["by_watchdog"] = True
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            timer = threading.Timer(timeout, _watchdog) if timeout else None
+            if timer is not None:
+                timer.daemon = True
+                timer.start()
+            try:
+                with open(out_path, "wb") as out:
+                    while True:
+                        piece = proc.stdout.read(1 << 20)   # 子进程没了就会返回 b""
+                        if not piece:
+                            break
+                        out.write(piece)
+            except OSError:
+                pass
+            finally:
+                if timer is not None:
+                    timer.cancel()
+                if killed["by_watchdog"]:
+                    try:
+                        proc.wait(timeout=30)
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    proc.wait()
+                try:
+                    proc.stdout.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        with open(err_path, "rb") as errf:
+            err = errf.read().decode("utf-8", "replace").strip()
+        if killed["by_watchdog"]:
+            raise ZstdError("zstd 解压超过 %d 秒未完成（已终止；通常是被安全软件拦截或"
+                            "可执行文件异常）" % timeout)
+        if proc.returncode != 0:
+            if tolerant and os.path.getsize(out_path) > 0:
+                log("      · zstd 报错(rc=%s)但已解出部分内容，按抢救模式继续：%s"
+                    % (proc.returncode, err[:120] or "无错误输出"))
+                return
+            raise ZstdError("zstd 解压失败(rc=%s)：%s"
+                            % (proc.returncode, err[:300] or "无错误输出"))
+    except (ZstdError, OSError) as exc:
+        if not _decompress_with_module(blob_path, start, end, out_path, tolerant):
+            raise
+        log("      · 系统 zstd 不可用（%s），已改用 python 的 zstandard 模块解压" % exc)
     finally:
-        try:
-            os.unlink(zf)
-        except OSError:
-            pass
+        for p in (zf, err_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
 
-def zstd_compress_file(src_path: str, out_path: str, zstd_exe: str, level: int = 3) -> None:
+def trim_partial_tail(fp: str) -> int:
+    """丢掉被写中断的最后一条不完整行；返回被截掉的字节数。"""
+    size = os.path.getsize(fp)
+    if size == 0:
+        return 0
+    with open(fp, "rb+") as f:
+        f.seek(size - 1)
+        if f.read(1) == b"\n":
+            return 0
+        cut = 0
+        pos = size
+        while pos > 0:
+            step = min(1 << 20, pos)
+            pos -= step
+            f.seek(pos)
+            idx = f.read(step).rfind(b"\n")
+            if idx >= 0:
+                cut = size - (pos + idx + 1)
+                f.truncate(pos + idx + 1)
+                break
+        else:
+            f.truncate(0)
+            cut = size
+    return cut
+
+
+def _compress_with_module(src_path: str, out_path: str, level: int = 3) -> bool:
+    """保底方案：系统 zstd 跑不动时，用 python 的 zstandard 模块压缩（单帧）。"""
+    try:
+        import zstandard  # type: ignore
+    except Exception:  # noqa: BLE001
+        return False
+    cctx = zstandard.ZstdCompressor(level=level)
+    with open(src_path, "rb") as src, open(out_path, "wb") as out:
+        cctx.copy_stream(src, out)
+    return True
+
+
+def zstd_compress_file(src_path: str, out_path: str, zstd_exe: str,
+                       level: int = 3, timeout: int = 900) -> None:
     if os.path.exists(out_path):
         os.unlink(out_path)
-    r = subprocess.run([zstd_exe, "-f", "-%d" % level, src_path, "-o", out_path],
-                       capture_output=True)
-    if r.returncode != 0:
-        raise RuntimeError("zstd 压缩失败: %s" % r.stderr.decode("utf-8", "replace")[:300])
+    err_path = out_path + ".err"
+    try:
+        try:
+            with open(err_path, "wb") as errf:
+                r = subprocess.run([zstd_exe, "-f", "-q", "-%d" % level, src_path, "-o", out_path],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=errf, timeout=timeout)
+            if r.returncode != 0:
+                with open(err_path, "rb") as errf:
+                    raise ZstdError("zstd 压缩失败：%s"
+                                    % errf.read().decode("utf-8", "replace")[:300])
+        except subprocess.TimeoutExpired as exc:
+            raise ZstdError("zstd 压缩超过 %d 秒未完成（已终止）" % timeout) from exc
+        if os.path.getsize(out_path) == 0:
+            raise ZstdError("压缩结果为空：%s" % out_path)
+    except (ZstdError, OSError) as exc:
+        if not _compress_with_module(src_path, out_path, level):
+            raise
+        log("      · 系统 zstd 压缩不可用（%s），已改用 python 的 zstandard 模块压缩" % exc)
+    finally:
+        try:
+            os.unlink(err_path)
+        except OSError:
+            pass
 
 
 def concat_files(parts: list[str], dest: str) -> int:
@@ -208,14 +431,17 @@ def concat_files(parts: list[str], dest: str) -> int:
 
 
 def iter_frame_lines(frame_files: list[str]):
-    """按行遍历多个帧解压文件；帧边界若切断了一行，则用 carry 续上。"""
-    carry = ""
+    """按行遍历多个帧解压文件（产出原始字节，便于未改动的行原样透传）。
+
+    帧边界若切断了一行，则用 carry 续上；每行都不带换行符。
+    """
+    carry = b""
     for fp in frame_files:
-        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+        with open(fp, "rb") as f:
             for raw in f:
                 line = carry + raw
-                carry = ""
-                if line.endswith("\n"):
+                carry = b""
+                if line.endswith(b"\n"):
                     line = line[:-1]
                     if line.strip():
                         yield line
@@ -401,18 +627,19 @@ class EmptyIdFixer:
         self.verbose = verbose
         self.repairs: list[str] = []
 
-    def feed(self, ev) -> None:
+    def feed(self, ev) -> bool:
+        """就地修一条事件；返回是否动过（没动过的行可以原样透传，不必重序列化）。"""
         t = ev.get("type")
         if t in ("step/start", "step/end", "turn/end"):
             self.active = None
-            return
+            return False
         d = ev.get("data")
         if not isinstance(d, dict):
-            return
+            return False
         if t == "assistant/message":
             content = (d.get("message") or {}).get("content")
             if not isinstance(content, list):
-                return
+                return False
             for idx, blk in enumerate(content):
                 if isinstance(blk, dict) and blk.get("type") == "tool-call" and is_empty(blk.get("id")):
                     new_id = "call_recovered_%s_%d" % (ev.get("seq"), idx + 1)
@@ -422,18 +649,23 @@ class EmptyIdFixer:
                     self.repairs.append(
                         "seq=%s: assistant/message 空 tool-call id -> %s（含内嵌流共 %d 处）"
                         % (ev.get("seq"), new_id, len(hits)))
-                    break
-        elif t == "tool/call" and self.active:
+                    return True
+            return False
+        if t == "tool/call" and self.active:
             if is_empty(d.get("callId")):
                 d["callId"] = self.active
                 self.repairs.append("seq=%s: tool/call 空 callId -> %s" % (ev.get("seq"), self.active))
-        elif t == "tool/result" and self.active:
+                return True
+            return False
+        if t == "tool/result" and self.active:
             hits = []
             fix_tool_result_ids(d, self.active, ev.get("seq"), hits)
             if hits:
                 self.repairs.append("seq=%s: tool/result 空 callId -> %s（%s）"
                                     % (ev.get("seq"), self.active, ",".join(sorted(set(hits)))))
             self.active = None
+            return bool(hits)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -533,22 +765,29 @@ class StreamStats:
 # ---------------------------------------------------------------------------
 
 def run_official_check(checker: str, filepath: str, verbose: bool):
-    if not checker or not os.path.exists(checker):
+    if not checker:
+        return None, "未找到官方校验器，跳过"
+    # 统一归一化：checker 与 filepath 一律转绝对路径后再用。
+    # 因为下面会把子进程 cwd 切到 checker 所在目录；若 checker 还是相对路径，
+    # node 会以新的 cwd 为基准再拼一次相对路径，报 Cannot find module。
+    checker = os.path.abspath(checker)
+    filepath = os.path.abspath(filepath)
+    if not os.path.exists(checker):
         return None, "未找到官方校验器，跳过"
     if not shutil.which("node"):
         return None, "环境里没有 node，跳过官方校验"
     try:
         r = subprocess.run(["node", checker, filepath], capture_output=True, text=True,
                            encoding="utf-8", errors="replace",
-                           cwd=os.path.dirname(os.path.abspath(checker)), timeout=900)
+                           cwd=os.path.dirname(checker), timeout=900)
         out = (r.stdout or "") + (r.stderr or "")
         if verbose:
-            print(out)
+            log(out)
         if r.returncode == 0 and "PASS" in out:
             return True, "PASS"
         if "Cannot find package" in out or "ERR_MODULE_NOT_FOUND" in out:
             return None, ("官方校验器依赖未安装：请在 %s 下执行 npm install，"
-                          "或加 --no-official-check 跳过" % os.path.dirname(os.path.abspath(checker)))
+                          "或加 --no-official-check 跳过" % os.path.dirname(checker))
         bad = [l.strip() for l in out.splitlines() if "✗" in l or "FAIL" in l or "Error" in l]
         return False, (" | ".join(bad[:4]) or out.strip()[-400:])
     except Exception as exc:  # noqa: BLE001
@@ -574,42 +813,62 @@ def process(path: str, outdir: str, args, zstd_exe: str, checker: str) -> dict:
     sid = os.path.basename(os.path.dirname(path)) or "session"
     basename = os.path.basename(path)
     report = {"path": path, "session": sid, "ok": False, "steps": []}
-    print("\n处理: %s" % path)
+    log("\n处理: %s" % path)
 
     work = tempfile.mkdtemp(prefix="dshfix-")
+    t_start = time.time()
     try:
         # ---- [1] 容器层 ----
         compressed = path.endswith(".zstd")
         if compressed:
+            log("      文件 %s，正在扫帧边界…" % fmt_size(os.path.getsize(path)))
             with open(path, "rb") as f:
                 head = f.read(4)
             if len(head) < 4 or int.from_bytes(head, "little") != ZSTD_MAGIC:
                 report["steps"].append("不是 zstd 容器")
-                print("  ✗ 不是 zstd 压缩的会话文件")
+                log("  ✗ 不是 zstd 压缩的会话文件")
                 return report
-            with open(path, "rb") as f:
-                probe = f.read()
-            frames, torn = scan_zstd_frames(probe)
-            del probe
-            if not frames:
-                report["steps"].append("没有完整帧")
-                print("  ✗ 文件里没有完整 zstd 帧")
-                return report
+            frames, torn = scan_frames_of_file(path)
             frame_files = []
             for i, (s, e) in enumerate(frames):
                 fp = os.path.join(work, "frame%d.jsonl" % i)
-                zstd_decompress_to(path, s, e, fp, zstd_exe)
+                t0 = time.time()
+                log("      解压帧 %d/%d（压缩 %s）…" % (i + 1, len(frames), fmt_size(e - s)))
+                zstd_decompress_to(path, s, e, fp, zstd_exe, args.zstd_timeout)
+                log("        ✓ %s，用时 %.1fs"
+                    % (fmt_size(os.path.getsize(fp)), time.time() - t0))
                 frame_files.append(fp)
+            salvaged = False
+            if torn is not None and args.salvage:
+                log("      尾帧在字节 %d 处被写中断；尝试抢救其中的完整行…" % torn)
+                fp = os.path.join(work, "frame%d.jsonl" % len(frames))
+                try:
+                    zstd_decompress_to(path, torn, os.path.getsize(path), fp, zstd_exe,
+                                       args.zstd_timeout, tolerant=True)
+                    cut = trim_partial_tail(fp)
+                    log("        抢救出 %s（丢掉不完整的尾行 %d 字节）"
+                        % (fmt_size(os.path.getsize(fp)), cut))
+                    if os.path.getsize(fp) > 0:
+                        frame_files.append(fp)
+                        salvaged = True
+                except Exception as exc:  # noqa: BLE001
+                    log("        抢救失败（%s），该帧按官方读法丢弃" % exc)
+            if not frame_files:
+                report["steps"].append("没有可用帧")
+                log("  ✗ 文件里没有可用的 zstd 帧")
+                return report
         else:
-            frames, torn, frame_files = [(0, os.path.getsize(path))], None, [path]
+            frames, torn, frame_files, salvaged = [(0, os.path.getsize(path))], None, [path], False
 
-        report["frames"] = len(frames)
+        report["frames"] = len(frame_files)
         report["torn_tail_offset"] = torn
-        print("  [1/6] 容器层: %d 个完整帧%s"
-              % (len(frames), "；尾帧在字节 %d 处被写中断（按官方读法丢弃）" % torn
-                 if torn is not None else ""))
+        report["salvaged_torn_tail"] = salvaged
+        log("  [1/6] 容器层: %d 个完整帧%s%s（用时 %.1fs）"
+            % (len(frames), "＋抢救尾帧" if salvaged else "",
+               "；尾帧在字节 %d 处被写中断（按官方读法丢弃）" % torn
+               if torn is not None else "", time.time() - t_start))
 
-        # ---- [2] 逐行扫描 + 变换（流式落盘）----
+        # ---- [2] 逐行扫描 + 变换（流式落盘；没改动过的行原样透传）----
         header = None
         before = StreamStats()
         after = StreamStats()
@@ -617,7 +876,9 @@ def process(path: str, outdir: str, args, zstd_exe: str, checker: str) -> dict:
         fixer = EmptyIdFixer(args.verbose)
         body_tmp = os.path.join(work, "body.jsonl")
         broken_lines = 0
+        touched = 0
         n_ev = 0
+        t0 = time.time()
         with open(body_tmp, "wb") as out:
             for line in iter_frame_lines(frame_files):
                 try:
@@ -629,59 +890,64 @@ def process(path: str, outdir: str, args, zstd_exe: str, checker: str) -> dict:
                     header = ev
                     continue
                 before.observe(ev)
-                fixer.feed(ev)
+                changed = fixer.feed(ev)
                 after.observe(ev)
                 tail.observe(ev)
-                out.write(dump_line(ev))
+                if changed:
+                    line = dump_line(ev)   # 只有真动过的行才重新序列化
+                    touched += 1
+                out.write(line)
                 out.write(b"\n")
                 n_ev += 1
-                if args.verbose and n_ev % 20000 == 0:
-                    print("        ...已扫描 %d 条事件" % n_ev)
+                if n_ev % 50000 == 0:
+                    log("        …已扫描 %d 条事件（%.0fs）" % (n_ev, time.time() - t0))
+        report["lines_touched"] = touched
         if header is None:
             report["steps"].append("没有 header 行")
-            print("  ✗ 文件里没有 header 行")
+            log("  ✗ 文件里没有 header 行")
             return report
         if not isinstance(header.get("version"), int):
             report["steps"].append("header 缺少 version")
-            print("  ✗ header 里没有整数 version")
+            log("  ✗ header 里没有整数 version")
             return report
         if broken_lines:
-            print("  ⚠ 有 %d 行 JSON 破损，已跳过（属撕裂尾部）" % broken_lines)
+            log("  ⚠ 有 %d 行 JSON 破损，已跳过（属撕裂尾部）" % broken_lines)
             report["steps"].append("跳过 %d 行破损 JSON" % broken_lines)
-        print("  [2/6] 逻辑层: header v%s, 事件 %d 条" % (header.get("version"), n_ev))
+        log("  [2/6] 逻辑层: header v%s, 事件 %d 条（改写 %d 条，用时 %.1fs）"
+            % (header.get("version"), n_ev, touched, time.time() - t0))
 
         b = before.snapshot(header)
         report["before"] = b
         if b["empty_callid_seqs"]:
-            print("       · 空 callId 的 tool/call: %d 条" % len(b["empty_callid_seqs"]))
+            log("       · 空 callId 的 tool/call: %d 条" % len(b["empty_callid_seqs"]))
         if b["empty_tool_name_seqs"]:
-            print("       · 空 name 的 tool/call: %d 条（原始名无法从日志确证，只报告不改）"
+            log("       · 空 name 的 tool/call: %d 条（原始名无法从日志确证，只报告不改）"
                   % len(b["empty_tool_name_seqs"]))
         if b["open_turn"] is not None:
-            print("       · 未闭合 turn=%s step=%s" % (b["open_turn"], b["open_step"]))
+            log("       · 未闭合 turn=%s step=%s" % (b["open_turn"], b["open_step"]))
         if b["calls_without_result"]:
-            print("       · 无结果的 tool/call: %d 个" % len(b["calls_without_result"]))
+            log("       · 无结果的 tool/call: %d 个" % len(b["calls_without_result"]))
         if b["calls_with_two_results"]:
-            print("       · 同一 callId 有 2 条结果: %d 组（compaction 常态，不动）"
+            log("       · 同一 callId 有 2 条结果: %d 组（compaction 常态，不动）"
                   % b["calls_with_two_results"])
 
         # ---- [3] 修复 A 结果 ----
         for line in fixer.repairs:
-            print("  [3/6] 修复A %s" % line)
+            log("  [3/6] 修复A %s" % line)
         if not fixer.repairs:
-            print("  [3/6] 修复A: 无需处理的空 callId")
+            log("  [3/6] 修复A: 无需处理的空 callId")
 
         # ---- [4] 修复 B：尾部闭合 ----
         rep_b = []
         if args.no_tail_close:
-            print("  [4/6] 修复B: 已按参数跳过尾部闭合")
+            log("  [4/6] 修复B: 已按参数跳过尾部闭合")
         elif header.get("version") != 4:
-            print("  [4/6] 修复B: header 是 v%s，不是 v4，不做尾部闭合" % header.get("version"))
+            log("  [4/6] 修复B: header 是 v%s，不是 v4，不做尾部闭合" % header.get("version"))
         else:
             rep_b = tail.closers()
             if rep_b:
                 for c in rep_b:
-                    print("  [4/6] 修复B + %s seq=%s %s"
+                    log("  [4/6] 修复B + %s seq=%s %s"
                           % (c["type"], c["seq"],
                              json.dumps(c.get("data", {}), ensure_ascii=False)[:110]))
                 with open(body_tmp, "ab") as out:
@@ -691,7 +957,7 @@ def process(path: str, outdir: str, args, zstd_exe: str, checker: str) -> dict:
                 for c in rep_b:
                     after.observe(c)
             else:
-                print("  [4/6] 修复B: 日志已平衡，无需闭合")
+                log("  [4/6] 修复B: 日志已平衡，无需闭合")
         report["repairs"] = {"empty_callid": fixer.repairs,
                              "tail_closers": [c["type"] for c in rep_b]}
 
@@ -700,12 +966,12 @@ def process(path: str, outdir: str, args, zstd_exe: str, checker: str) -> dict:
         report["after"] = after.snapshot(header)
         if problems:
             report["steps"].append("自检未通过")
-            print("  [5/6] 自检 ✗")
+            log("  [5/6] 自检 ✗")
             for p in problems:
-                print("        - %s" % p)
-            print("      已放弃写回，原文件未改动。")
+                log("        - %s" % p)
+            log("      已放弃写回，原文件未改动。")
             return report
-        print("  [5/6] 自检 ✅  seq 稠密 / 结构平衡 / 调用均有结果")
+        log("  [5/6] 自检 ✅  seq 稠密 / 结构平衡 / 调用均有结果")
 
         # ---- [6] 写回：官方两帧布局 ----
         hdr_tmp = os.path.join(work, "header.jsonl")
@@ -714,8 +980,9 @@ def process(path: str, outdir: str, args, zstd_exe: str, checker: str) -> dict:
             f.write(b"\n")
         hdr_zst = os.path.join(work, "header.zst")
         body_zst = os.path.join(work, "body.zst")
-        zstd_compress_file(hdr_tmp, hdr_zst, zstd_exe)
-        zstd_compress_file(body_tmp, body_zst, zstd_exe)
+        log("      正在压缩回写（两帧布局）…")
+        zstd_compress_file(hdr_tmp, hdr_zst, zstd_exe, timeout=args.zstd_timeout)
+        zstd_compress_file(body_tmp, body_zst, zstd_exe, timeout=args.zstd_timeout)
         new_tmp = os.path.join(work, basename)   # 保留原名，便于官方校验器做文件名/版本一致性检查
         nbytes = concat_files([hdr_zst, body_zst], new_tmp)
         report["bytes"] = nbytes
@@ -737,45 +1004,45 @@ def process(path: str, outdir: str, args, zstd_exe: str, checker: str) -> dict:
         report["repaired_copy"] = rep_copy
 
         if ok_off is True:
-            print("  [6/6] 官方校验 ✅ PASS")
+            log("  [6/6] 官方校验 ✅ PASS")
         elif ok_off is False:
-            print("  [6/6] 官方校验 ✗ %s" % msg_off)
+            log("  [6/6] 官方校验 ✗ %s" % msg_off)
         else:
-            print("  [6/6] 官方校验 ~ %s" % msg_off)
+            log("  [6/6] 官方校验 ~ %s" % msg_off)
 
         if args.apply:
             if ok_off is False:
                 report["steps"].append("官方校验失败，未覆盖原文件")
-                print("      官方校验未通过，已保留原文件，放弃 --apply。")
+                log("      官方校验未通过，已保留原文件，放弃 --apply。")
                 return report
             with open(path, "wb") as f:
                 with open(new_tmp, "rb") as src:
                     shutil.copyfileobj(src, f, 1 << 20)
                 f.flush()
                 os.fsync(f.fileno())
-            print("      ✅ 已覆盖原文件；备份：%s" % backup)
+            log("      ✅ 已覆盖原文件；备份：%s" % backup)
         else:
-            print("      ✅ 修复副本：%s" % rep_copy)
-            print("         （加 --apply 才会覆盖原文件）")
+            log("      ✅ 修复副本：%s" % rep_copy)
+            log("         （加 --apply 才会覆盖原文件）")
         report["ok"] = True
+        log("      完成，总用时 %.1fs" % (time.time() - t_start))
         return report
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def dry_run(path: str, zstd_exe: str) -> dict:
+def dry_run(path: str, zstd_exe: str, timeout: int = 900) -> dict:
     """只诊断：不写任何文件，也不做变换。"""
     work = tempfile.mkdtemp(prefix="dshdry-")
     try:
         if path.endswith(".zstd"):
-            with open(path, "rb") as f:
-                probe = f.read()
-            frames, torn = scan_zstd_frames(probe)
-            del probe
+            frames, torn = scan_frames_of_file(path)
             frame_files = []
             for i, (s, e) in enumerate(frames):
                 fp = os.path.join(work, "frame%d.jsonl" % i)
-                zstd_decompress_to(path, s, e, fp, zstd_exe)
+                log("      [dry-run] 解压帧 %d/%d（压缩 %s）…"
+                    % (i + 1, len(frames), fmt_size(e - s)))
+                zstd_decompress_to(path, s, e, fp, zstd_exe, timeout)
                 frame_files.append(fp)
         else:
             frames, torn, frame_files = [(0, os.path.getsize(path))], None, [path]
@@ -791,21 +1058,60 @@ def dry_run(path: str, zstd_exe: str) -> dict:
                 continue
             st.observe(ev)
         d = st.snapshot(header or {})
-        print("\n[dry-run] %s" % path)
+        log("\n[dry-run] %s" % path)
         if header is None:
-            print("  ✗ 没有 header 行")
+            log("  ✗ 没有 header 行")
             return {"path": path, "dry_run": True, "error": "no header"}
-        print("  v%s, %d 个完整帧%s, 事件 %d"
+        log("  v%s, %d 个完整帧%s, 事件 %d"
               % (header.get("version"), len(frames), "（尾帧撕裂）" if torn is not None else "",
                  d["event_count"]))
-        print("  未闭合 turn/step: %s/%s   无结果调用: %d   空 name: %d   空 callId: %d   双结果组: %d"
+        log("  未闭合 turn/step: %s/%s   无结果调用: %d   空 name: %d   空 callId: %d   双结果组: %d"
               % (d["open_turn"], d["open_step"], len(d["calls_without_result"]),
                  len(d["empty_tool_name_seqs"]), len(d["empty_callid_seqs"]),
                  d["calls_with_two_results"]))
-        print("  诊断：%s" % ("文件结构完好" if not st.problems() else "；".join(st.problems())))
+        log("  诊断：%s" % ("文件结构完好" if not st.problems() else "；".join(st.problems())))
         return {"path": path, "dry_run": True, "diagnose": d}
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def probe(path: str, zstd_exe: str, timeout: int = 900) -> dict:
+    """只探测容器层：文件多大、几个帧、每帧解压要多久、header 是什么。
+
+    当「进度停在某一步」时，先跑这个：一屏就能看出是不是卡在 zstd 解压上，
+    以及文件到底有多大（大文件慢是正常的，不是死循环）。
+    """
+    log("\n[探测] %s" % path)
+    size = os.path.getsize(path)
+    log("  文件大小：%s" % fmt_size(size))
+    if not path.endswith(".zstd"):
+        log("  未压缩的 jsonl，无需解压")
+        return {"path": path, "probe": True, "size": size, "frames": 1}
+    t0 = time.time()
+    frames, torn = scan_frames_of_file(path)
+    log("  扫帧：%d 个完整帧%s（用时 %.2fs）"
+        % (len(frames), "；尾帧在字节 %d 处被写中断" % torn if torn is not None else "",
+           time.time() - t0))
+    if not frames:
+        log("  ✗ 没有完整帧")
+        return {"path": path, "probe": True, "size": size, "frames": 0}
+    work = tempfile.mkdtemp(prefix="dshprobe-")
+    try:
+        for i, (s, e) in enumerate(frames):
+            fp = os.path.join(work, "f%d.jsonl" % i)
+            t0 = time.time()
+            zstd_decompress_to(path, s, e, fp, zstd_exe, timeout)
+            got = os.path.getsize(fp)
+            log("  帧 %d：压缩 %s → 解压 %s，用时 %.2fs"
+                % (i, fmt_size(e - s), fmt_size(got), time.time() - t0))
+            if i == 0:
+                with open(fp, "rb") as fh:
+                    first = fh.readline().decode("utf-8", "replace").strip()
+                log("    header: %s" % first[:220])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    log("  zstd 可用，容器层没有卡点。")
+    return {"path": path, "probe": True, "size": size, "frames": len(frames)}
 
 
 def main() -> int:
@@ -814,17 +1120,22 @@ def main() -> int:
     ap.add_argument("--out", default=None, help="输出目录（默认 <root>_修复输出）")
     ap.add_argument("--apply", action="store_true", help="官方校验通过后覆盖原文件")
     ap.add_argument("--dry-run", action="store_true", help="只诊断，不写任何文件")
+    ap.add_argument("--probe", action="store_true", help="只探测容器层（看大小/帧/解压耗时）")
     ap.add_argument("--zstd-exe", default=None, help="zstd 可执行文件路径")
+    ap.add_argument("--no-salvage", dest="salvage", action="store_false", default=True,
+                    help="尾帧被写中断时不尝试抢救，直接按官方读法丢弃该帧")
+    ap.add_argument("--zstd-timeout", type=int, default=900,
+                    help="单次 zstd 调用的超时秒数，默认 900；超时就终止并报错，不会一直挂着")
     ap.add_argument("--no-tail-close", action="store_true", help="跳过尾部闭合（只做空 callId 回填）")
     ap.add_argument("--no-official-check", action="store_true", help="跳过官方校验")
     ap.add_argument("--checker", default=None, help="官方校验器路径（默认同目录 官方校验器/官方校验.mjs）")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
-    print("DSH 会话修复器 %s" % VERSION)
+    log("DSH 会话修复器 %s" % VERSION)
     root = os.path.abspath(args.root)
     if not os.path.exists(root):
-        print("路径不存在：%s" % root)
+        log("路径不存在：%s" % root)
         return 2
     here = os.path.dirname(os.path.abspath(__file__))
     outdir = os.path.abspath(args.out) if args.out else root + "_修复输出"
@@ -834,39 +1145,45 @@ def main() -> int:
 
     try:
         zstd_exe = find_zstd(args.zstd_exe)
-        print("zstd: %s" % zstd_exe)
+        log("zstd: %s" % zstd_exe)
     except FileNotFoundError as exc:
-        print("✗ %s" % exc)
+        log("✗ %s" % exc)
         return 2
 
     targets = collect_targets(root)
     if not targets:
-        print("没有找到 .jsonl.zstd / .jsonl 会话文件")
+        log("没有找到 .jsonl.zstd / .jsonl 会话文件")
         return 2
-    print("待处理会话：%d 个" % len(targets))
+    log("待处理会话：%d 个" % len(targets))
 
     reports = []
     for t in targets:
-        if args.dry_run:
+        if args.probe:
             try:
-                reports.append(dry_run(t, zstd_exe))
+                reports.append(probe(t, zstd_exe, args.zstd_timeout))
             except Exception as exc:  # noqa: BLE001
-                print("\n[dry-run] %s  ✗ %s" % (t, exc))
+                log("\n[探测] %s  ✗ %s" % (t, exc))
+                reports.append({"path": t, "probe": True, "error": str(exc)})
+        elif args.dry_run:
+            try:
+                reports.append(dry_run(t, zstd_exe, args.zstd_timeout))
+            except Exception as exc:  # noqa: BLE001
+                log("\n[dry-run] %s  ✗ %s" % (t, exc))
                 reports.append({"path": t, "dry_run": True, "error": str(exc)})
         else:
             try:
                 reports.append(process(t, outdir, args, zstd_exe, checker))
             except Exception as exc:  # noqa: BLE001
-                print("  ✗ 处理失败：%s" % exc)
+                log("  ✗ 处理失败：%s" % exc)
                 reports.append({"path": t, "ok": False, "error": str(exc)})
 
-    if not args.dry_run:
+    if not args.dry_run and not args.probe:
         os.makedirs(outdir, exist_ok=True)
         rep_path = os.path.join(outdir, "修复报告.json")
         with open(rep_path, "w", encoding="utf-8") as f:
             json.dump({"version": VERSION, "时间": time.strftime("%Y-%m-%d %H:%M:%S"),
                        "root": root, "会话": reports}, f, ensure_ascii=False, indent=2)
-        print("\n报告：%s" % rep_path)
+        log("\n报告：%s" % rep_path)
 
     ok = all(r.get("ok") or r.get("dry_run") for r in reports)
     return 0 if ok else 1
