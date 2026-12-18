@@ -58,6 +58,40 @@ DSH 会话修复器（V4 原生版）
                进度看起来停住时先跑这个，一屏就能看出卡在哪一步。
   --version  : 只打印版本号后退出（先确认你跑的是哪一份脚本）。
 
+版本变更（v4.0.7）
+------------------
+  针对「官方升到 0.3.0-rc4 后，校验规则是否变了」的实测结论：
+  1. 两代官方包（0.2.3-alpha.3 与 0.3.0-rc4）逐项核对：
+     - V4 的格式版本号仍是 4；事件词表仍是 65 条，且逐条完全一致（无增无删）；
+     - 官方收尾规则 repair.ts 逐字节未变（因此修复 B 的 3 条收尾逻辑照旧成立）；
+     - 「cwd 必须是绝对路径」「tool call id 不允许空串」两条硬规则未变
+       （0.3.0-rc4 实测仍会把空 callId 的文件判 FAIL）。
+     结论：本工具的修复 A / 修复 B 在两代官方包下都成立，修复逻辑无需改动。
+  2. 实际发生的改变（影响"读会话"的链路，但不影响修复判定）：
+     - 新增首方包 @deepseek-ai/dsh-session-store，validateSessionLog 迁到该包；
+       format-catalog 0.3.0-rc4 已把它列为 peerDependency，npm install 会自动装上。
+     - 头部 origin 的允许值新增 rewind；V4 迁移边里 llm/retry 的关系校验被重写。
+     - 插件记录在 rc4 被正式化为 plugin: 命名空间（appendPluginRecord /
+       pluginRecordOf），判定标准仍是事件自带 ignorable:true —— 与本工具
+       对 plugin:timeline/* 的放行口径一致。
+  3. 官方校验器随之更新：
+     - 输出新增「官方链路」行，直接打印本次实际生效的官方包版本，PASS/FAIL 可复核；
+     - 容器层改为按文件头魔数判定，被改名成 .zst / .bin 的会话不再被误判为
+       "未压缩文本"（此前只认 .zstd 扩展名，会报出假的 header 不是合法 JSON）。
+
+版本变更（v4.0.6）
+------------------
+  针对「会话看着正常，却被判词表外事件类型 -> FAIL，工具据此认为修不好」：
+  1. 官方读法：类型不在 KNOWN_SESSION_EVENT_TYPES 内、但事件自带 ignorable:true
+     的，属于下游插件写入的记录，官方允许保留并安全跳过
+     （dsh-session 源码 known-event-types.ts 注释写明：下游插件事件本就按设计
+     不在词表内，靠事件自带的 ignorable 标记与官方兼容）。
+     只有「不在词表内 且 未标 ignorable」的类型才是真违规。
+  2. 官方校验器（官方校验器/官方校验.mjs）此前拿词表硬比对，凡不在词表内一律
+     判 FAIL、没看 ignorable；现改为按上述官方语义判定，并在报告里如实列出
+     带 ignorable 的插件事件（如 plugin:timeline/*）为「已按官方规则忽略」。
+  3. 修复器对这些插件事件的处理不变：原样透传，不删、不改、不重命名。
+
 版本变更（v4.0.4）
 ------------------
   容器层改成「零管道 + 原生直写」，针对「解压慢 / 解压像卡住」：
@@ -115,7 +149,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "v4.0.5.20261204"
+VERSION = "v4.0.7.20261218"
 
 ZSTD_MAGIC = 0xFD2FB528
 

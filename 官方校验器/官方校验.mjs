@@ -13,10 +13,15 @@
  *   node 官方校验.mjs <session.vN.jsonl.zstd | session.vN.jsonl> [--json] [--quiet]
  *        [--win32-paths auto|on|off]
  *
+ * 规则来源：随已装的 @deepseek-ai/* 版本而变。报告首行会打印实际生效的版本，
+ *   实测 0.2.3-alpha.3 与 0.3.0-rc.4 两代都能跑（V4 的格式版本号始终是 4）。
+ *
  * 退出码：0 = PASS，1 = FAIL，2 = 用法/IO 错误
  */
 
 import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
 import { basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
@@ -60,6 +65,34 @@ import {
   KNOWN_SESSION_EVENT_TYPES,
   interruptedTurnClosers,
 } from '@deepseek-ai/dsh-session'
+
+/**
+ * 探测实际生效的官方包版本。
+ *
+ * 校验规则本身就在首方包里（入口、词表、迁移边），所以报告必须写清这次是拿
+ * 哪一版规则判的，PASS/FAIL 才可复核。探测失败只影响这一行信息输出。
+ */
+const OFFICIAL_PACKAGES = ['@deepseek-ai/dsh-session', '@deepseek-ai/dsh-session-format-catalog']
+
+function installedVersion(name) {
+  const probes = [
+    () => createRequire(import.meta.url).resolve(`${name}/package.json`),
+    () => fileURLToPath(import.meta.resolve(`${name}/package.json`)),
+  ]
+  for (const probe of probes) {
+    try {
+      const json = JSON.parse(readFileSync(probe(), 'utf8'))
+      if (typeof json.version === 'string') return json.version
+    } catch { /* 换下一种探测方式 */ }
+  }
+  return null
+}
+
+function officialChain() {
+  const out = {}
+  for (const name of OFFICIAL_PACKAGES) out[name] = installedVersion(name) ?? '未安装或不可读'
+  return out
+}
 
 const ZSTD_MAGIC = 0xfd2fb528
 
@@ -127,7 +160,7 @@ function main() {
   const win32Mode = flag('win32-paths', 'auto')
 
   const log = (...a) => { if (!quiet && !asJson) console.log(...a) }
-  const result = { file: path, layers: [], pass: false, notes: [] }
+  const result = { file: path, layers: [], pass: false, notes: [], official: officialChain() }
 
   if (!path) {
     console.error('用法: node 官方校验.mjs <session.vN.jsonl.zstd|session.vN.jsonl> [--json] [--quiet] [--win32-paths auto|on|off]')
@@ -142,9 +175,14 @@ function main() {
     process.exit(2)
   }
 
+  log(`官方链路: ${Object.entries(result.official).map(([k, v]) => `${k}@${v}`).join('  ')}`)
+
   // ---- L1 容器层 ----
+  // 按文件头魔数判定，而不是扩展名：DSH 的两帧布局、被改名成 .zst/.bin 的会话都是
+  // 合法 zstd 容器，只看扩展名会把它们误当未压缩文本，从而报出假的 header 不是合法 JSON。
+  const isZstd = bytes.length >= 4 && bytes.readUInt32LE(0) === ZSTD_MAGIC
   let text
-  if (path.endsWith('.zstd')) {
+  if (isZstd) {
     let scan
     try {
       scan = scanZstdFrames(bytes)
@@ -169,7 +207,8 @@ function main() {
   } else {
     text = bytes.toString('utf8')
     result.frames = 1
-    log('L1 容器层: 未压缩 .jsonl')
+    const zstdNamed = /\.zst(d)?$/.test(path)
+    log(`L1 容器层: 未压缩 .jsonl${zstdNamed ? '（扩展名是 zstd 系，但文件头不是 zstd 魔数）' : ''}`)
   }
 
   const lines = text.split('\n').filter(l => l !== '')
@@ -252,11 +291,43 @@ function main() {
   result.inheritedEventCount = artifact.inheritedEventCount
   result.eventTypes = Object.fromEntries([...types].sort((a, b) => b[1] - a[1]))
 
-  if (unknown.length) {
-    result.layers.push({ layer: '事件词表', pass: false, detail: `词表外事件类型: ${unknown.join(', ')}` })
+  // 官方读法（dsh-session/src/surface.ts）：类型不在词表内、但事件带 ignorable:true 时，
+  // 属于下游插件写入的可忽略记录，官方允许保留并安全跳过——这不是格式错误。
+  // 只有"不在词表内 且 没有 ignorable 标记"的类型才是真违规：官方会拒绝解释该日志。
+  const ignoredPluginTypes = new Map()
+  const offendingTypes = new Map()
+  const offendingSeqs = []
+  for (const e of events) {
+    if (KNOWN_SESSION_EVENT_TYPES.has(e.type)) continue
+    if (e.ignorable === true) {
+      ignoredPluginTypes.set(e.type, (ignoredPluginTypes.get(e.type) ?? 0) + 1)
+      continue
+    }
+    offendingTypes.set(e.type, (offendingTypes.get(e.type) ?? 0) + 1)
+    if (offendingSeqs.length < 10) offendingSeqs.push(e.seq)
+  }
+  result.unknownEventTypes = unknown
+  result.pluginEventTypes = Object.fromEntries(ignoredPluginTypes)
+
+  if (offendingTypes.size) {
+    result.layers.push({
+      layer: '事件词表', pass: false,
+      detail: `词表外且未标 ignorable 的事件类型: ${[...offendingTypes.keys()].join(', ')}`
+        + `（首现 seq ${offendingSeqs.join(', ')}）`,
+    })
     return finish(result, asJson, quiet)
   }
-  log(`   事件词表: 全部 ${types.size} 种类型都在官方 KNOWN_SESSION_EVENT_TYPES 内`)
+  if (ignoredPluginTypes.size) {
+    const summary = [...ignoredPluginTypes].map(([t, n]) => `${t}×${n}`).join(', ')
+    result.layers.push({
+      layer: '事件词表', pass: true,
+      detail: `${types.size - ignoredPluginTypes.size} 种类型在官方词表内；${ignoredPluginTypes.size} 种下游插件事件带 ignorable 标记，按官方规则安全忽略（${summary}）`,
+    })
+    result.notes.push('插件事件靠事件自带 ignorable:true 与官方兼容（官方 known-event-types.ts 注释写明：下游插件事件本就按设计不在词表内），不是会话损坏')
+  } else {
+    result.layers.push({ layer: '事件词表', pass: true, detail: `全部 ${types.size} 种类型都在官方 KNOWN_SESSION_EVENT_TYPES 内` })
+  }
+  log(`   事件词表: ${types.size} 种类型，其中 ${ignoredPluginTypes.size} 种为 ignorable 插件事件（官方按可忽略处理）`)
 
   // ---- 结构诊断 ----
   const calls = new Map()
